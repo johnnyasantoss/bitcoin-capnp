@@ -267,9 +267,12 @@ impl BlockTemplateServerTrait for BlockTemplateServer {
 
     fn submit_solution(
         &mut self,
-        _params: bitcoin_capnp::generated::mining_capnp::block_template::SubmitSolutionParams,
+        params: bitcoin_capnp::generated::mining_capnp::block_template::SubmitSolutionParams,
         mut results: SubmitSolutionResults,
     ) -> Promise<(), capnp::Error> {
+        if let Err(e) = require_thread_context(params.get().and_then(|p| p.get_context())) {
+            return Promise::err(e);
+        }
         results.get().set_result(true);
         Promise::ok(())
     }
@@ -297,18 +300,24 @@ impl MiningServerTrait for MiningServer {
 
     fn is_initial_block_download(
         &mut self,
-        _params: bitcoin_capnp::generated::mining_capnp::mining::IsInitialBlockDownloadParams,
+        params: bitcoin_capnp::generated::mining_capnp::mining::IsInitialBlockDownloadParams,
         mut results: IsInitialBlockDownloadResults,
     ) -> Promise<(), capnp::Error> {
+        if let Err(e) = require_thread_context(params.get().and_then(|p| p.get_context())) {
+            return Promise::err(e);
+        }
         results.get().set_result(false);
         Promise::ok(())
     }
 
     fn get_tip(
         &mut self,
-        _params: bitcoin_capnp::generated::mining_capnp::mining::GetTipParams,
+        params: bitcoin_capnp::generated::mining_capnp::mining::GetTipParams,
         mut results: GetTipResults,
     ) -> Promise<(), capnp::Error> {
+        if let Err(e) = require_thread_context(params.get().and_then(|p| p.get_context())) {
+            return Promise::err(e);
+        }
         results.get().set_has_result(true);
         let mut tip = results.get().init_result();
         tip.set_hash(&TIP_HASH);
@@ -318,9 +327,12 @@ impl MiningServerTrait for MiningServer {
 
     fn wait_tip_changed(
         &mut self,
-        _params: bitcoin_capnp::generated::mining_capnp::mining::WaitTipChangedParams,
+        params: bitcoin_capnp::generated::mining_capnp::mining::WaitTipChangedParams,
         mut results: WaitTipChangedResults,
     ) -> Promise<(), capnp::Error> {
+        if let Err(e) = require_thread_context(params.get().and_then(|p| p.get_context())) {
+            return Promise::err(e);
+        }
         let mut tip = results.get().init_result();
         tip.set_hash(&TIP_HASH);
         tip.set_height(TIP_HEIGHT);
@@ -455,6 +467,13 @@ async fn initialization_extracts_mining_and_processes_requests() {
                 .expect("fake node reports a tip");
             assert_eq!(tip.hash, TIP_HASH.to_vec());
             assert_eq!(tip.height, TIP_HEIGHT);
+            let changed_tip = ipc
+                .mining
+                .wait_tip_changed(&TIP_HASH.to_vec(), 1000.0)
+                .await
+                .expect("wait_tip_changed succeeds");
+            assert_eq!(changed_tip.hash, TIP_HASH.to_vec());
+            assert_eq!(changed_tip.height, TIP_HEIGHT);
 
             let cancel = tokio_util::sync::CancellationToken::new();
             assert_eq!(
@@ -528,14 +547,14 @@ async fn coinbase_methods_with_present_commitment() {
 
             assert_eq!(
                 monitor
-                    .get_coinbase_commitment()
+                    .get_coinbase_commitment(&PAYOUT_SCRIPT)
                     .await
                     .expect("get_coinbase_commitment succeeds"),
                 COMMITMENT.to_vec()
             );
             assert_eq!(
                 monitor
-                    .get_witness_commitment_index()
+                    .get_witness_commitment_index(&PAYOUT_SCRIPT)
                     .await
                     .expect("get_witness_commitment_index succeeds"),
                 1,
@@ -577,7 +596,7 @@ async fn coinbase_methods_without_commitment_or_witness() {
             assert_coinbase_fields(&coinbase, &template.borrow().coinbase, &PAYOUT_SCRIPT, &[]);
             assert_eq!(
                 monitor
-                    .get_coinbase_commitment()
+                    .get_coinbase_commitment(&PAYOUT_SCRIPT)
                     .await
                     .expect("get_coinbase_commitment succeeds"),
                 Vec::<u8>::new(),
@@ -585,7 +604,7 @@ async fn coinbase_methods_without_commitment_or_witness() {
             );
             assert_eq!(
                 monitor
-                    .get_witness_commitment_index()
+                    .get_witness_commitment_index(&PAYOUT_SCRIPT)
                     .await
                     .expect("get_witness_commitment_index succeeds"),
                 -1,
@@ -617,7 +636,7 @@ async fn commitment_extended_trailing_and_multiple_matches() {
                 vec![canned_output(0, &extended_script)];
             assert_eq!(
                 monitor
-                    .get_coinbase_commitment()
+                    .get_coinbase_commitment(&PAYOUT_SCRIPT)
                     .await
                     .expect("extended commitment succeeds"),
                 COMMITMENT.to_vec(),
@@ -625,7 +644,7 @@ async fn commitment_extended_trailing_and_multiple_matches() {
             );
             assert_eq!(
                 monitor
-                    .get_witness_commitment_index()
+                    .get_witness_commitment_index(&PAYOUT_SCRIPT)
                     .await
                     .expect("extended index succeeds"),
                 1
@@ -638,7 +657,7 @@ async fn commitment_extended_trailing_and_multiple_matches() {
             ];
             assert_eq!(
                 monitor
-                    .get_coinbase_commitment()
+                    .get_coinbase_commitment(&PAYOUT_SCRIPT)
                     .await
                     .expect("multiple commitments succeed"),
                 COMMITMENT_B.to_vec(),
@@ -646,11 +665,48 @@ async fn commitment_extended_trailing_and_multiple_matches() {
             );
             assert_eq!(
                 monitor
-                    .get_witness_commitment_index()
+                    .get_witness_commitment_index(&PAYOUT_SCRIPT)
                     .await
                     .expect("multiple index succeeds"),
                 3,
                 "required index 2 plus the payout at index 0 is final index 3"
+            );
+
+            template.borrow_mut().coinbase.required_outputs = vec![canned_output(5, &[0x51])];
+            let payout_commitment_script = commitment_script(&COMMITMENT);
+            assert_eq!(
+                monitor
+                    .get_coinbase_commitment(&payout_commitment_script)
+                    .await
+                    .expect("payout-only commitment succeeds"),
+                COMMITMENT.to_vec(),
+                "the payout output itself is searched"
+            );
+            assert_eq!(
+                monitor
+                    .get_witness_commitment_index(&payout_commitment_script)
+                    .await
+                    .expect("payout-only index succeeds"),
+                0,
+                "a payout-only match is final index 0"
+            );
+
+            template.borrow_mut().coinbase.required_outputs =
+                vec![commitment_output(&COMMITMENT_B)];
+            assert_eq!(
+                monitor
+                    .get_coinbase_commitment(&payout_commitment_script)
+                    .await
+                    .expect("payout-versus-required commitment succeeds"),
+                COMMITMENT_B.to_vec(),
+                "a later required match outranks the payout match"
+            );
+            assert_eq!(
+                monitor
+                    .get_witness_commitment_index(&payout_commitment_script)
+                    .await
+                    .expect("payout-versus-required index succeeds"),
+                1
             );
 
             let _ = std::fs::remove_file(&path);
@@ -719,6 +775,72 @@ async fn coinbase_validation_errors() {
             expect_invalid_coinbase(coinbase_call(&monitor).await, "reward over MAX_MONEY");
             template.borrow_mut().coinbase.block_reward_remaining = BLOCK_REWARD;
 
+            // Raw signed -1 required-output value (eight 0xff bytes)
+            // decodes as a huge unsigned Amount and must be rejected by
+            // every affected method.
+            let mut raw_negative = vec![0xff; 8];
+            raw_negative.extend_from_slice(&[0x01, 0x51]);
+            template.borrow_mut().coinbase.required_outputs = vec![raw_negative];
+            expect_invalid_coinbase(
+                coinbase_call(&monitor).await,
+                "raw -1 required output value",
+            );
+            expect_invalid_coinbase(
+                monitor.get_coinbase_commitment(&PAYOUT_SCRIPT).await,
+                "raw -1 required output value",
+            );
+            expect_invalid_coinbase(
+                monitor.get_witness_commitment_index(&PAYOUT_SCRIPT).await,
+                "raw -1 required output value",
+            );
+
+            let mut raw_over_max = 2_100_000_000_000_001i64.to_le_bytes().to_vec();
+            raw_over_max.extend_from_slice(&[0x01, 0x51]);
+            template.borrow_mut().coinbase.required_outputs = vec![raw_over_max];
+            expect_invalid_coinbase(
+                coinbase_call(&monitor).await,
+                "required output value over MAX_MONEY",
+            );
+            expect_invalid_coinbase(
+                monitor.get_coinbase_commitment(&PAYOUT_SCRIPT).await,
+                "required output value over MAX_MONEY",
+            );
+            expect_invalid_coinbase(
+                monitor.get_witness_commitment_index(&PAYOUT_SCRIPT).await,
+                "required output value over MAX_MONEY",
+            );
+
+            // Cumulative final total: exactly MAX_MONEY succeeds,
+            // MAX_MONEY + 1 fails through every affected method.
+            template.borrow_mut().coinbase.block_reward_remaining = 2_100_000_000_000_000 - 1;
+            template.borrow_mut().coinbase.required_outputs = vec![canned_output(1, &[0x51])];
+            let exact_max = monitor
+                .get_coinbase_tx(&PAYOUT_SCRIPT, &[])
+                .await
+                .expect("final total of exactly MAX_MONEY is valid");
+            let exact_tx: Transaction =
+                consensus::deserialize(&exact_max).expect("exact-max coinbase decodes");
+            assert_eq!(
+                exact_tx
+                    .output
+                    .iter()
+                    .map(|o| o.value.to_sat())
+                    .sum::<u64>(),
+                2_100_000_000_000_000
+            );
+            template.borrow_mut().coinbase.required_outputs = vec![canned_output(2, &[0x51])];
+            expect_invalid_coinbase(coinbase_call(&monitor).await, "final total MAX_MONEY + 1");
+            expect_invalid_coinbase(
+                monitor.get_coinbase_commitment(&PAYOUT_SCRIPT).await,
+                "final total MAX_MONEY + 1",
+            );
+            expect_invalid_coinbase(
+                monitor.get_witness_commitment_index(&PAYOUT_SCRIPT).await,
+                "final total MAX_MONEY + 1",
+            );
+            template.borrow_mut().coinbase.block_reward_remaining = BLOCK_REWARD;
+            template.borrow_mut().coinbase.required_outputs = vec![commitment_output(&COMMITMENT)];
+
             let valid_output = commitment_output(&COMMITMENT);
             let mut truncated = valid_output.clone();
             truncated.pop();
@@ -737,8 +859,14 @@ async fn coinbase_validation_errors() {
             ] {
                 template.borrow_mut().coinbase.required_outputs = outputs;
                 expect_invalid_coinbase(coinbase_call(&monitor).await, what);
-                expect_invalid_coinbase(monitor.get_coinbase_commitment().await, what);
-                expect_invalid_coinbase(monitor.get_witness_commitment_index().await, what);
+                expect_invalid_coinbase(
+                    monitor.get_coinbase_commitment(&PAYOUT_SCRIPT).await,
+                    what,
+                );
+                expect_invalid_coinbase(
+                    monitor.get_witness_commitment_index(&PAYOUT_SCRIPT).await,
+                    what,
+                );
             }
 
             // CompactSize boundaries: 252-byte script (1-byte length) and
