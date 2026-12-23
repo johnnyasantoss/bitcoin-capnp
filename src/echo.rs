@@ -46,4 +46,16 @@ impl EchoClient {
             .map_err(|_| BitcoinCapnpError::ActorDisconnected)?;
         rx.await.map_err(|_| BitcoinCapnpError::ActorDisconnected)?
     }
+
+    /// Destroy the echo capability on the node.
+    ///
+    /// Sends the Echo interface's `destroy` method and waits for its
+    /// completion.
+    pub async fn destroy(&self) -> Result<(), BitcoinCapnpError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::EchoDestroy { reply: tx })
+            .map_err(|_| BitcoinCapnpError::ActorDisconnected)?;
+        rx.await.map_err(|_| BitcoinCapnpError::ActorDisconnected)?
+    }
 }
