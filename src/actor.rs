@@ -91,10 +91,12 @@ pub(crate) enum Command {
     },
     MonitorGetCoinbaseCommitment {
         monitor_id: u64,
+        payout_script: Vec<u8>,
         reply: oneshot::Sender<Result<Vec<u8>, BitcoinCapnpError>>,
     },
     MonitorGetWitnessCommitmentIndex {
         monitor_id: u64,
+        payout_script: Vec<u8>,
         reply: oneshot::Sender<Result<i32, BitcoinCapnpError>>,
     },
     MonitorGetCoinbaseMerklePath {
@@ -305,8 +307,6 @@ struct Int64List;
 struct DataList;
 struct Unit;
 struct Text;
-struct CoinbaseCommitment;
-struct WitnessCommitmentIndexMarker;
 
 // Bool: is_test_chain, is_initial_block_download, submit_solution
 impl ExtractResult<crate::generated::mining_capnp::mining::is_test_chain_results::Owned> for Bool {
@@ -462,38 +462,6 @@ impl ExtractResult<crate::generated::echo_capnp::echo::echo_results::Owned> for 
     }
 }
 
-// CoinbaseCommitment: witness commitment derived from requiredOutputs.
-impl ExtractResult<crate::generated::mining_capnp::block_template::get_coinbase_tx_results::Owned>
-    for CoinbaseCommitment
-{
-    type Output = Vec<u8>;
-    fn extract(
-        r: <crate::generated::mining_capnp::block_template::get_coinbase_tx_results::Owned as capnp::traits::Owned>::Reader<'_>,
-    ) -> Result<Vec<u8>, BitcoinCapnpError> {
-        let outputs = decode_required_outputs(r.get_result()?)?;
-        Ok(find_witness_commitment(&outputs)
-            .map(|(_, commitment)| commitment)
-            .unwrap_or_default())
-    }
-}
-
-// WitnessCommitmentIndexMarker: index in the final coinbase layout, where
-// the caller payout occupies index 0, so a required-output index `i`
-// becomes `i + 1`. Returns -1 when absent.
-impl ExtractResult<crate::generated::mining_capnp::block_template::get_coinbase_tx_results::Owned>
-    for WitnessCommitmentIndexMarker
-{
-    type Output = i32;
-    fn extract(
-        r: <crate::generated::mining_capnp::block_template::get_coinbase_tx_results::Owned as capnp::traits::Owned>::Reader<'_>,
-    ) -> Result<i32, BitcoinCapnpError> {
-        let outputs = decode_required_outputs(r.get_result()?)?;
-        Ok(find_witness_commitment(&outputs)
-            .map(|(index, _)| index as i32 + 1)
-            .unwrap_or(-1))
-    }
-}
-
 fn invalid_coinbase(message: String) -> BitcoinCapnpError {
     BitcoinCapnpError::InvalidCoinbaseData(message)
 }
@@ -518,9 +486,64 @@ fn decode_required_outputs(
                 "required output {i} is not canonically encoded"
             )));
         }
+        if output.value > bitcoin::Amount::MAX_MONEY {
+            return Err(invalid_coinbase(format!(
+                "required output {i} value {} satoshis exceeds MAX_MONEY",
+                output.value.to_sat()
+            )));
+        }
         decoded.push(output);
     }
     Ok(decoded)
+}
+
+fn validated_reward_sats(
+    coinbase: crate::generated::mining_capnp::coinbase_tx::Reader<'_>,
+) -> Result<u64, BitcoinCapnpError> {
+    let reward = coinbase.get_block_reward_remaining();
+    if reward < 0 {
+        return Err(invalid_coinbase(format!(
+            "blockRewardRemaining is negative: {reward}"
+        )));
+    }
+    let reward_sats = u64::try_from(reward).expect("nonnegative i64 fits u64");
+    if reward_sats > bitcoin::Amount::MAX_MONEY.to_sat() {
+        return Err(invalid_coinbase(format!(
+            "blockRewardRemaining exceeds MAX_MONEY: {reward_sats} satoshis"
+        )));
+    }
+    Ok(reward_sats)
+}
+
+/// Build and validate the final coinbase output list shared by assembly
+/// and commitment extraction: the payout output first, then every
+/// required output. Each required output must individually be within
+/// `MAX_MONEY` (checked during decoding), and the cumulative total must
+/// not overflow or exceed `MAX_MONEY`.
+fn final_outputs(
+    coinbase: crate::generated::mining_capnp::coinbase_tx::Reader<'_>,
+    payout_script: &[u8],
+) -> Result<Vec<bitcoin::TxOut>, BitcoinCapnpError> {
+    let reward_sats = validated_reward_sats(coinbase)?;
+    let mut outputs = Vec::with_capacity(1 + coinbase.get_required_outputs()?.len() as usize);
+    outputs.push(bitcoin::TxOut {
+        value: bitcoin::Amount::from_sat(reward_sats),
+        script_pubkey: bitcoin::ScriptBuf::from_bytes(payout_script.to_vec()),
+    });
+    outputs.extend(decode_required_outputs(coinbase)?);
+
+    let mut total: u64 = 0;
+    for output in &outputs {
+        total = total.checked_add(output.value.to_sat()).ok_or_else(|| {
+            invalid_coinbase("final coinbase output total overflows u64".to_string())
+        })?;
+        if total > bitcoin::Amount::MAX_MONEY.to_sat() {
+            return Err(invalid_coinbase(format!(
+                "final coinbase output total {total} satoshis exceeds MAX_MONEY"
+            )));
+        }
+    }
+    Ok(outputs)
 }
 
 /// Assemble consensus-serialized coinbase transaction bytes from the
@@ -535,19 +558,6 @@ fn assemble_coinbase_tx(
     payout_script: &[u8],
     extra_nonce: &[u8],
 ) -> Result<Vec<u8>, BitcoinCapnpError> {
-    let reward = coinbase.get_block_reward_remaining();
-    if reward < 0 {
-        return Err(invalid_coinbase(format!(
-            "blockRewardRemaining is negative: {reward}"
-        )));
-    }
-    let reward_sats = u64::try_from(reward).expect("nonnegative i64 fits u64");
-    if reward_sats > bitcoin::Amount::MAX_MONEY.to_sat() {
-        return Err(invalid_coinbase(format!(
-            "blockRewardRemaining exceeds MAX_MONEY: {reward_sats} satoshis"
-        )));
-    }
-
     let mut script_sig = coinbase.get_script_sig_prefix()?.to_vec();
     script_sig.extend_from_slice(extra_nonce);
     if !(2..=100).contains(&script_sig.len()) {
@@ -570,12 +580,7 @@ fn assemble_coinbase_tx(
         bitcoin::Witness::default()
     };
 
-    let mut outputs = Vec::with_capacity(1 + coinbase.get_required_outputs()?.len() as usize);
-    outputs.push(bitcoin::TxOut {
-        value: bitcoin::Amount::from_sat(reward_sats),
-        script_pubkey: bitcoin::ScriptBuf::from_bytes(payout_script.to_vec()),
-    });
-    outputs.extend(decode_required_outputs(coinbase)?);
+    let outputs = final_outputs(coinbase, payout_script)?;
 
     let tx = bitcoin::Transaction {
         version: bitcoin::transaction::Version::non_standard(coinbase.get_version() as i32),
@@ -593,8 +598,8 @@ fn assemble_coinbase_tx(
 
 const WITNESS_COMMITMENT_PREFIX: [u8; 6] = [0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
 
-/// Find the BIP141 witness commitment among decoded required outputs.
-/// Returns `(required-output index, 32-byte commitment)` for the highest
+/// Find the BIP141 witness commitment among final coinbase outputs.
+/// Returns `(final-output index, 32-byte commitment)` for the highest
 /// matching output: scriptPubKey of at least 38 bytes starting with
 /// `OP_RETURN`, a 36-byte push, and the commitment magic. Trailing bytes
 /// after the commitment are permitted.
@@ -626,6 +631,23 @@ async fn fetch_coinbase_bytes(
     )?;
     let resp = await_response(prom, None).await?;
     assemble_coinbase_tx(resp.get()?.get_result()?, payout_script, extra_nonce)
+}
+
+/// Fetch and validate the final coinbase output list via one
+/// `getCoinbaseTx` round trip. Shared by both commitment methods so they
+/// apply exactly the same value rules as assembly.
+async fn fetch_final_outputs(
+    thread_client: &ThreadIpcClient,
+    template_client: &BlockTemplateIpcClient,
+    payout_script: &[u8],
+) -> Result<Vec<bitcoin::TxOut>, BitcoinCapnpError> {
+    let prom = send_request(
+        thread_client,
+        || template_client.get_coinbase_tx_request(),
+        |_| Ok(()),
+    )?;
+    let resp = await_response(prom, None).await?;
+    final_outputs(resp.get()?.get_result()?, payout_script)
 }
 
 /// Reply helper: send `result` to `reply`; warn if the caller already
@@ -987,7 +1009,11 @@ impl Actor {
                 .await;
                 deliver(reply, result);
             }
-            Command::MonitorGetCoinbaseCommitment { monitor_id, reply } => {
+            Command::MonitorGetCoinbaseCommitment {
+                monitor_id,
+                payout_script,
+                reply,
+            } => {
                 let client = match self.monitors.get(&monitor_id) {
                     Some(state) => state.template_ipc_client.clone(),
                     None => {
@@ -995,16 +1021,22 @@ impl Actor {
                         return Ok(());
                     }
                 };
-                self.make_req(
-                    CoinbaseCommitment,
-                    || client.get_coinbase_tx_request(),
-                    |_| Ok(()),
-                    None,
-                    reply,
-                )
+                let result = async {
+                    let outputs =
+                        fetch_final_outputs(&self.thread_ipc_client, &client, &payout_script)
+                            .await?;
+                    Ok(find_witness_commitment(&outputs)
+                        .map(|(_, commitment)| commitment)
+                        .unwrap_or_default())
+                }
                 .await;
+                deliver(reply, result);
             }
-            Command::MonitorGetWitnessCommitmentIndex { monitor_id, reply } => {
+            Command::MonitorGetWitnessCommitmentIndex {
+                monitor_id,
+                payout_script,
+                reply,
+            } => {
                 let client = match self.monitors.get(&monitor_id) {
                     Some(state) => state.template_ipc_client.clone(),
                     None => {
@@ -1012,14 +1044,16 @@ impl Actor {
                         return Ok(());
                     }
                 };
-                self.make_req(
-                    WitnessCommitmentIndexMarker,
-                    || client.get_coinbase_tx_request(),
-                    |_| Ok(()),
-                    None,
-                    reply,
-                )
+                let result = async {
+                    let outputs =
+                        fetch_final_outputs(&self.thread_ipc_client, &client, &payout_script)
+                            .await?;
+                    Ok(find_witness_commitment(&outputs)
+                        .map(|(index, _)| index as i32)
+                        .unwrap_or(-1))
+                }
                 .await;
+                deliver(reply, result);
             }
             Command::MonitorGetCoinbaseMerklePath { monitor_id, reply } => {
                 let client = match self.monitors.get(&monitor_id) {

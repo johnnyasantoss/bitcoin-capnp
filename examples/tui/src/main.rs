@@ -24,6 +24,12 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_MESSAGES: usize = 100;
 
+/// Display-only dummy payout script (`OP_TRUE`) used when this example
+/// only inspects coinbase commitment data for display. It is not a real
+/// payout destination and must not be used to construct a coinbase for
+/// actual block submission.
+const DISPLAY_PAYOUT_SCRIPT: &[u8] = &[0x51];
+
 enum Event {
     Key(KeyEvent),
     Render,
@@ -245,8 +251,14 @@ async fn fetch_template(state: &mut AppState) {
         state.block_size = monitor.get_block().await.ok().map(|b| b.len());
         state.tx_fees = monitor.get_tx_fees().await.ok();
         state.tx_sigops = monitor.get_tx_sigops().await.ok();
-        state.coinbase_commitment = monitor.get_coinbase_commitment().await.ok();
-        state.witness_commitment_index = monitor.get_witness_commitment_index().await.ok();
+        state.coinbase_commitment = monitor
+            .get_coinbase_commitment(DISPLAY_PAYOUT_SCRIPT)
+            .await
+            .ok();
+        state.witness_commitment_index = monitor
+            .get_witness_commitment_index(DISPLAY_PAYOUT_SCRIPT)
+            .await
+            .ok();
         state.merkle_path_count = monitor
             .get_coinbase_merkle_path()
             .await
