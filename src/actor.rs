@@ -950,42 +950,55 @@ impl Actor {
                 .await;
             }
             Command::MonitorGetCoinbaseTx { monitor_id, reply } => {
-                match self.monitors.get(&monitor_id) {
-                    Some(_) => {
-                        todo!()
-                    }
+                let client = match self.monitors.get(&monitor_id) {
+                    Some(state) => state.template_ipc_client.clone(),
                     None => {
                         deliver(reply, Err(BitcoinCapnpError::MonitorNotFound(monitor_id)));
+                        return Ok(());
                     }
-                }
+                };
+                self.make_req(
+                    CoinbaseTxBytes,
+                    || client.get_coinbase_tx_request(),
+                    |_| Ok(()),
+                    None,
+                    reply,
+                )
+                .await;
             }
             Command::MonitorGetCoinbaseCommitment { monitor_id, reply } => {
-                match self.monitors.get(&monitor_id) {
-                    Some(_) => {
-                        todo!()
-                    }
+                let client = match self.monitors.get(&monitor_id) {
+                    Some(state) => state.template_ipc_client.clone(),
                     None => {
                         deliver(reply, Err(BitcoinCapnpError::MonitorNotFound(monitor_id)));
+                        return Ok(());
                     }
-                }
+                };
+                self.make_req(
+                    CoinbaseCommitment,
+                    || client.get_coinbase_tx_request(),
+                    |_| Ok(()),
+                    None,
+                    reply,
+                )
+                .await;
             }
             Command::MonitorGetWitnessCommitmentIndex { monitor_id, reply } => {
-                match self.monitors.get(&monitor_id) {
-                    Some(state) => {
-                        todo!()
-                        // let mut req = state
-                        //     .template_ipc_client
-                        //     .get_witness_commitment_index_request();
-                        // req.get()
-                        //     .get_context()?
-                        //     .set_thread(self.thread_ipc_client.clone());
-                        // let response = req.send().promise.await?;
-                        // let _ = reply.send(Ok(response.get()?.get_result()));
-                    }
+                let client = match self.monitors.get(&monitor_id) {
+                    Some(state) => state.template_ipc_client.clone(),
                     None => {
                         deliver(reply, Err(BitcoinCapnpError::MonitorNotFound(monitor_id)));
+                        return Ok(());
                     }
-                }
+                };
+                self.make_req(
+                    WitnessCommitmentIndexMarker,
+                    || client.get_coinbase_tx_request(),
+                    |_| Ok(()),
+                    None,
+                    reply,
+                )
+                .await;
             }
             Command::MonitorGetCoinbaseMerklePath { monitor_id, reply } => {
                 let client = match self.monitors.get(&monitor_id) {

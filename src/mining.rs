@@ -217,7 +217,9 @@ impl MonitorClient {
     }
 
     /// Fetch the current block template and coinbase from Bitcoin Core.
-    /// Returns (block_bytes, coinbase_bytes).
+    /// Returns (block_bytes, coinbase_bytes). The coinbase bytes are the
+    /// same assembled transaction returned by [`Self::get_coinbase_tx`],
+    /// not the dummy coinbase inside the block bytes.
     pub async fn fetch_block_template(&self) -> Result<(Vec<u8>, Vec<u8>), BitcoinCapnpError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
@@ -278,6 +280,11 @@ impl MonitorClient {
     }
 
     /// Get the serialized coinbase transaction.
+    ///
+    /// Assembled client-side from the structured `CoinbaseTx` returned by
+    /// the node's `getCoinbaseTx` method: null prevout, the returned
+    /// scriptSig prefix, sequence and lock time, the required outputs
+    /// verbatim, and the single witness stack item when present.
     pub async fn get_coinbase_tx(&self) -> Result<Vec<u8>, BitcoinCapnpError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
@@ -290,6 +297,11 @@ impl MonitorClient {
     }
 
     /// Get the witness commitment hash from the coinbase transaction.
+    ///
+    /// Derived client-side from the required outputs of the structured
+    /// coinbase transaction (the current schema has no commitment RPC).
+    /// Returns the 32-byte commitment, or an empty vector when the
+    /// coinbase carries no witness commitment output.
     pub async fn get_coinbase_commitment(&self) -> Result<Vec<u8>, BitcoinCapnpError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
@@ -302,6 +314,10 @@ impl MonitorClient {
     }
 
     /// Get the index of the witness commitment output in the coinbase.
+    ///
+    /// Derived client-side from the required outputs of the structured
+    /// coinbase transaction. Returns `-1` when there is no witness
+    /// commitment output.
     pub async fn get_witness_commitment_index(&self) -> Result<i32, BitcoinCapnpError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
