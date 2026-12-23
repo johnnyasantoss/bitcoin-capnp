@@ -27,4 +27,9 @@ pub enum BitcoinCapnpError {
     /// The requested monitor ID does not exist in the actor.
     #[error("Monitor not found: {0}")]
     MonitorNotFound(u64),
+    /// The structured coinbase data returned by the node failed validation
+    /// (malformed required outputs, invalid witness, invalid reward amount,
+    /// or an out-of-range final scriptSig produced by assembly).
+    #[error("Invalid structured coinbase data: {0}")]
+    InvalidCoinbaseData(String),
 }
