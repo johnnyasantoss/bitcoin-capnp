@@ -178,6 +178,8 @@ async fn init_actor(
         || init_client.make_echo_request(),
         |_| Ok(()),
     )?;
+    let mining_response = await_response(mining_prom, None).await?;
+    let mining_ipc_client: MiningIpcClient = mining_response.get()?.get_result()?;
     let echo_response = await_response(echo_prom, None).await?;
     let echo_ipc_client: EchoIpcClient = echo_response.get()?.get_result()?;
 
