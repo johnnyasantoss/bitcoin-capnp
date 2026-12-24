@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -9,6 +9,8 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use futures::StreamExt;
+use heh::app::Application;
+use heh::decoder::Encoding;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -16,10 +18,17 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Paragraph, Wrap};
 use ratatui::Frame;
 use ratatui::Terminal;
+use tempfile::NamedTempFile;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const MAX_MESSAGES: usize = 100;
+
+/// Display-only dummy payout script (`OP_TRUE`) used when this example
+/// only inspects coinbase commitment data for display. It is not a real
+/// payout destination and must not be used to construct a coinbase for
+/// actual block submission.
+const DISPLAY_PAYOUT_SCRIPT: &[u8] = &[0x51];
 
 enum Event {
     Key(KeyEvent),
@@ -40,11 +49,22 @@ enum InputMode {
     Coinbase,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Focus {
+    Main,
+    Template,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum ConnectionState {
     Connecting,
     Connected,
     Failed(String),
+}
+
+struct HehView {
+    _tempfile: NamedTempFile,
+    app: Application,
 }
 
 struct AppState {
@@ -62,6 +82,8 @@ struct AppState {
     coinbase_commitment: Option<Vec<u8>>,
     witness_commitment_index: Option<i32>,
     merkle_path_count: Option<usize>,
+    focus: Focus,
+    heh_view: Option<HehView>,
     input_mode: InputMode,
     version_buf: String,
     timestamp_buf: String,
@@ -90,6 +112,8 @@ impl AppState {
             coinbase_commitment: None,
             witness_commitment_index: None,
             merkle_path_count: None,
+            focus: Focus::Main,
+            heh_view: None,
             input_mode: InputMode::Normal,
             version_buf: String::new(),
             timestamp_buf: String::new(),
@@ -110,7 +134,7 @@ impl AppState {
     }
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 2 {
@@ -159,7 +183,7 @@ async fn run_app(path: &Path, cancel: CancellationToken) {
     spawn_keyboard_task(cancel.clone(), tui_tx.clone());
     spawn_render_task(cancel.clone(), tui_tx.clone());
 
-    let _ = terminal.draw(|f| draw(f, &state));
+    let _ = terminal.draw(|f| draw(f, &mut state));
 
     // Spawn connection as a background task so the TUI stays responsive.
     let ipc_clone = ipc.clone();
@@ -193,6 +217,23 @@ async fn run_app(path: &Path, cancel: CancellationToken) {
         }
     });
 
+    let ipc_clone = ipc.clone();
+    let tui_tx_clone = tui_tx.clone();
+    let cancel_clone = cancel.clone();
+    // ensure min 1s refresh rate
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = cancel_clone.cancelled() => break,
+                _ = interval.tick() => {
+                    let _ = tui_tx_clone.send(Event::Render);
+                }
+            }
+        }
+    });
+
     main_loop(
         &mut terminal,
         &mut tui_rx,
@@ -210,13 +251,50 @@ async fn fetch_template(state: &mut AppState) {
         state.block_size = monitor.get_block().await.ok().map(|b| b.len());
         state.tx_fees = monitor.get_tx_fees().await.ok();
         state.tx_sigops = monitor.get_tx_sigops().await.ok();
-        state.coinbase_commitment = monitor.get_coinbase_commitment().await.ok();
-        state.witness_commitment_index = monitor.get_witness_commitment_index().await.ok();
+        state.coinbase_commitment = monitor
+            .get_coinbase_commitment(DISPLAY_PAYOUT_SCRIPT)
+            .await
+            .ok();
+        state.witness_commitment_index = monitor
+            .get_witness_commitment_index(DISPLAY_PAYOUT_SCRIPT)
+            .await
+            .ok();
         state.merkle_path_count = monitor
             .get_coinbase_merkle_path()
             .await
             .ok()
             .map(|p| p.len());
+    }
+
+    rebuild_heh_view(state);
+}
+
+fn build_heh_view(header: &[u8]) -> Result<HehView, String> {
+    let mut tempfile = NamedTempFile::new().map_err(|e| e.to_string())?;
+    tempfile.write_all(header).map_err(|e| e.to_string())?;
+    let file = tempfile.reopen().map_err(|e| e.to_string())?;
+    let app = Application::new(file, Encoding::Utf8, 0).map_err(|e| e.to_string())?;
+    Ok(HehView {
+        _tempfile: tempfile,
+        app,
+    })
+}
+
+fn rebuild_heh_view(state: &mut AppState) {
+    let Some(header) = state.block_header.clone() else {
+        state.heh_view = None;
+        return;
+    };
+    if header.is_empty() {
+        state.heh_view = None;
+        return;
+    }
+    match build_heh_view(&header) {
+        Ok(view) => state.heh_view = Some(view),
+        Err(e) => {
+            state.heh_view = None;
+            state.push_message(format!("error: heh view failed to build: {e}"));
+        }
     }
 }
 
@@ -297,9 +375,8 @@ async fn main_loop(
                     }
                     Some(Event::ActionResult(msg)) => {
                         state.is_waiting = false;
-                        if msg.contains("tip:") {
-                            // Parse node info messages to update state fields.
-                            // Simpler: refetch template on any action result that looks like a template update.
+                        if msg == "Template refreshed" || msg.starts_with("Template updated") {
+                            fetch_template(state).await;
                         }
                         state.push_message(msg);
                     }
@@ -317,7 +394,6 @@ async fn main_loop(
 fn is_quit_key(key: &KeyEvent) -> bool {
     matches!(key.code, KeyCode::Char('q'))
         || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
-        || key.code == KeyCode::Esc
 }
 
 async fn handle_key(
@@ -332,6 +408,11 @@ async fn handle_key(
         return;
     }
 
+    if state.focus == Focus::Template {
+        handle_template_key(key, state, cancel);
+        return;
+    }
+
     if state.input_mode != InputMode::Normal {
         handle_input_mode(key, state, ipc, cancel, tui_tx).await;
         return;
@@ -342,6 +423,11 @@ async fn handle_key(
     }
 
     match key.code {
+        KeyCode::Tab => {
+            if state.heh_view.is_some() {
+                state.focus = Focus::Template;
+            }
+        }
         KeyCode::Char('r') => {
             state.push_message("Refreshing template...".into());
             let ipc_c = ipc.clone();
@@ -457,35 +543,21 @@ async fn handle_key(
             state.coinbase_buf.clear();
             state.push_message("Enter solution: version (dec)".into());
         }
-        KeyCode::Char('d') => {
-            let ipc_c = ipc.clone();
-            let tx = tui_tx.clone();
-            let c = cancel.clone();
-            tokio::spawn(async move {
-                let timeout = CancellationToken::new();
-                let timeout_c = timeout.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(10)).await;
-                    timeout_c.cancel();
-                });
-                let result = tokio::select! {
-                    _ = c.cancelled() => return,
-                    _ = timeout.cancelled() => Err("destroy timed out".to_string()),
-                    r = ipc_c.echo.destroy() => {
-                        r.map_err(|e| format!("destroy error: {e}"))
-                    }
-                };
-                match result {
-                    Ok(()) => {
-                        let _ = tx.send(Event::ActionResult("Echo destroyed".to_string()));
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Event::ActionError(e));
-                    }
-                }
-            });
-        }
         _ => {}
+    }
+}
+
+fn handle_template_key(key: KeyEvent, state: &mut AppState, cancel: &CancellationToken) {
+    match key.code {
+        KeyCode::Tab => state.focus = Focus::Main,
+        _ => match state.heh_view.as_mut() {
+            Some(view) => match view.app.handle_input(&CEvent::Key(key)) {
+                Ok(true) => {}
+                Ok(false) => cancel.cancel(),
+                Err(e) => state.push_message(format!("error: heh input failed: {e}")),
+            },
+            None => state.focus = Focus::Main,
+        },
     }
 }
 
@@ -637,15 +709,14 @@ fn init_terminal() -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
     Terminal::new(CrosstermBackend::new(stdout))
 }
 
-fn draw(f: &mut Frame, state: &AppState) {
-    let [title_area, mid_area, template_area, bottom_area, msg_area, legend_area, status_area] =
+fn draw(f: &mut Frame, state: &mut AppState) {
+    let [title_area, mid_area, template_area, bottom_area, msg_area, status_area] =
         Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(5),
             Constraint::Min(0),
             Constraint::Length(5),
-            Constraint::Length(3),
-            Constraint::Length(1),
+            Constraint::Length(4),
             Constraint::Length(1),
         ])
         .areas(f.area());
@@ -665,7 +736,6 @@ fn draw(f: &mut Frame, state: &AppState) {
     render_summary(f, summary_area, state);
     render_actions(f, actions_area, state);
     render_messages(f, msg_area, state);
-    render_legend(f, legend_area);
     render_status(f, status_area, state);
 }
 
@@ -751,47 +821,31 @@ fn render_chain_tip(f: &mut Frame, area: Rect, state: &AppState) {
     f.render_widget(Paragraph::new(text).block(block), area);
 }
 
-fn render_template(f: &mut Frame, area: Rect, state: &AppState) {
-    let block = Block::bordered().title("TEMPLATE");
-
-    let inner = if let Some(header) = &state.block_header {
-        let mut text = render_hexdump(header);
-        text.lines.push(Line::from(Span::raw("")));
-
-        if let Some(commitment) = &state.coinbase_commitment {
-            let hex: String = commitment.iter().map(|b| format!("{b:02x}")).collect();
-            text.lines.push(Line::from(vec![
-                Span::styled("coinbase commitment: ", Style::default().fg(Color::Cyan)),
-                Span::styled(hex, Style::default().fg(Color::White)),
-            ]));
-        }
-        let ws = state
-            .witness_commitment_index
-            .map(|i| format!("{i}"))
-            .unwrap_or_else(|| "—".into());
-        text.lines.push(Line::from(vec![
-            Span::styled("witness idx:        ", Style::default().fg(Color::Cyan)),
-            Span::styled(ws, Style::default().fg(Color::White)),
-        ]));
-        let mp = state
-            .merkle_path_count
-            .map(|c| format!("{c}"))
-            .unwrap_or_else(|| "—".into());
-        text.lines.push(Line::from(vec![
-            Span::styled("merkle paths:       ", Style::default().fg(Color::Cyan)),
-            Span::styled(mp, Style::default().fg(Color::White)),
-        ]));
-
-        Paragraph::new(text).block(block).wrap(Wrap { trim: false })
+fn render_template(f: &mut Frame, area: Rect, state: &mut AppState) {
+    let focused = state.focus == Focus::Template;
+    let mut block = Block::bordered();
+    if focused {
+        block = block.title("TEMPLATE (tab: unfocus)");
+        block = block.border_style(Style::default().fg(Color::Cyan));
     } else {
-        Paragraph::new(Line::from(Span::styled(
-            " No template — press r to refresh",
-            Style::default().fg(Color::DarkGray),
-        )))
-        .block(block)
-    };
+        block = block.title("TEMPLATE");
+    }
 
-    f.render_widget(inner, area);
+    match state.heh_view.as_mut() {
+        Some(view) => {
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+            view.app.render_frame(f, inner);
+        }
+        None => f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " No template — press r to refresh",
+                Style::default().fg(Color::DarkGray),
+            )))
+            .block(block),
+            area,
+        ),
+    }
 }
 
 fn render_summary(f: &mut Frame, area: Rect, state: &AppState) {
@@ -873,7 +927,6 @@ fn render_actions(f: &mut Frame, area: Rect, state: &AppState) {
                 Span::raw(format!("wait next template{wait_suffix}")),
             ]),
             Line::from(vec![key_binding("s"), Span::raw("submit solution")]),
-            Line::from(vec![key_binding("d"), Span::raw("destroy echo")]),
             Line::from(vec![key_binding("q"), Span::raw("quit")]),
         ]),
     };
@@ -926,17 +979,6 @@ fn render_messages(f: &mut Frame, area: Rect, state: &AppState) {
     );
 }
 
-fn render_legend(f: &mut Frame, area: Rect) {
-    let text = Line::from(vec![
-        Span::styled(" OFFSET=cyan ", Style::default().fg(Color::Cyan)),
-        Span::styled("HEX=white ", Style::default().fg(Color::White)),
-        Span::styled("NUL=dark_gray ", Style::default().fg(Color::DarkGray)),
-        Span::styled("ASC=green ", Style::default().fg(Color::Green)),
-        Span::styled("NON-PRINT=dark_gray", Style::default().fg(Color::DarkGray)),
-    ]);
-    f.render_widget(Paragraph::new(text), area);
-}
-
 fn render_status(f: &mut Frame, area: Rect, state: &AppState) {
     match &state.connection_state {
         ConnectionState::Connecting => {
@@ -982,7 +1024,7 @@ fn render_status(f: &mut Frame, area: Rect, state: &AppState) {
                     hint("e", "echo"),
                     hint("w", "wait"),
                     hint("s", "submit"),
-                    hint("d", "destroy"),
+                    hint("tab", "template"),
                     hint("q", "quit"),
                 ]);
                 f.render_widget(Paragraph::new(text), area);
@@ -1000,80 +1042,6 @@ fn hint(key: &str, action: &str) -> Span<'static> {
     )
 }
 
-fn render_hexdump(data: &[u8]) -> Text<'static> {
-    let mut lines: Vec<Line<'static>> = Vec::new();
-
-    let header = Line::from(vec![
-        Span::styled("  OFFSET  ", Style::default().fg(Color::Cyan)),
-        Span::styled("│ ", Style::default().add_modifier(Modifier::DIM)),
-        Span::styled("00 01 02 03 04 05 06 07", Style::default().fg(Color::White)),
-        Span::styled("  │ ", Style::default().add_modifier(Modifier::DIM)),
-        Span::styled("ASCII", Style::default().fg(Color::Green)),
-    ]);
-    lines.push(header);
-    lines.push(Line::from(Span::styled(
-        "──────────┼─────────────────────┼──────",
-        Style::default().add_modifier(Modifier::DIM),
-    )));
-
-    for (row, chunk) in data.chunks(8).enumerate() {
-        let mut spans: Vec<Span<'static>> = Vec::new();
-
-        spans.push(Span::styled(
-            format!("  {:#06x}  ", row * 8),
-            Style::default().fg(Color::Cyan),
-        ));
-
-        spans.push(Span::styled(
-            "│ ",
-            Style::default().add_modifier(Modifier::DIM),
-        ));
-
-        for (i, byte) in chunk.iter().enumerate() {
-            if i > 0 {
-                spans.push(Span::raw(" "));
-            }
-            let style = if *byte == 0 {
-                Style::default().fg(Color::DarkGray)
-            } else {
-                Style::default().fg(Color::White)
-            };
-            spans.push(Span::styled(format!("{byte:02x}"), style));
-        }
-
-        let remaining = 8 - chunk.len();
-        if remaining > 0 {
-            for _ in 0..remaining {
-                spans.push(Span::raw("   "));
-            }
-        }
-
-        spans.push(Span::styled(
-            " │ ",
-            Style::default().add_modifier(Modifier::DIM),
-        ));
-
-        for byte in chunk {
-            let (ch, style) = if byte.is_ascii_graphic() || *byte == b' ' {
-                (*byte as char, Style::default().fg(Color::Green))
-            } else {
-                ('.', Style::default().fg(Color::DarkGray))
-            };
-            spans.push(Span::styled(ch.to_string(), style));
-        }
-
-        if remaining > 0 {
-            for _ in 0..remaining {
-                spans.push(Span::raw(" "));
-            }
-        }
-
-        lines.push(Line::from(spans));
-    }
-
-    Text::from(lines)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1081,10 +1049,10 @@ mod tests {
 
     #[test]
     fn test_draw_empty_state_no_panic() {
-        let state = AppState::new("/test/sock");
+        let mut state = AppState::new("/test/sock");
         let backend = TestBackend::new(80, 30);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| draw(f, &state)).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
     }
 
     #[test]
@@ -1108,15 +1076,15 @@ mod tests {
 
         let backend = TestBackend::new(80, 30);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| draw(f, &state)).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
     }
 
     #[test]
     fn test_draw_very_small_terminal_no_panic() {
-        let state = AppState::new("/test/sock");
+        let mut state = AppState::new("/test/sock");
         let backend = TestBackend::new(40, 10);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| draw(f, &state)).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
     }
 
     #[test]
@@ -1127,7 +1095,7 @@ mod tests {
 
         let backend = TestBackend::new(80, 30);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| draw(f, &state)).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
     }
 
     #[test]
@@ -1147,7 +1115,7 @@ mod tests {
 
             let backend = TestBackend::new(80, 30);
             let mut terminal = Terminal::new(backend).unwrap();
-            terminal.draw(|f| draw(f, &state)).unwrap();
+            terminal.draw(|f| draw(f, &mut state)).unwrap();
         }
     }
 
@@ -1159,7 +1127,7 @@ mod tests {
 
         let backend = TestBackend::new(80, 30);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| draw(f, &state)).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
     }
 
     #[test]
@@ -1171,63 +1139,6 @@ mod tests {
         assert_eq!(decode_hex("deadbeef"), Some(vec![0xde, 0xad, 0xbe, 0xef]));
         assert_eq!(decode_hex("xyz"), None);
         assert_eq!(decode_hex("gg"), None);
-    }
-
-    #[test]
-    fn test_render_hexdump_empty() {
-        let text = render_hexdump(&[]);
-        assert_eq!(text.lines.len(), 2);
-        assert!(!text.lines[0].spans.is_empty());
-    }
-
-    #[test]
-    fn test_render_hexdump_header() {
-        let data = vec![0xa3, 0xf2, 0xe1, 0xd0, 0x00, 0x00, 0x00, 0x01];
-        let text = render_hexdump(&data);
-        let header_str: String = text.lines[0]
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(header_str.contains("OFFSET"));
-        assert!(header_str.contains("ASCII"));
-    }
-
-    #[test]
-    fn test_render_hexdump_data_row() {
-        let data = vec![0xa3, 0xf2, 0xe1, 0xd0, 0x00, 0x00, 0x00, 0x01];
-        let text = render_hexdump(&data);
-        let row_2_str: String = text.lines[2]
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert!(row_2_str.contains("0x0000"));
-        assert!(row_2_str.contains("a3"));
-        assert!(row_2_str.contains("f2"));
-    }
-
-    #[test]
-    fn test_render_hexdump_all_colors() {
-        let data: Vec<u8> = (0x00..=0x07).collect();
-        let text = render_hexdump(&data);
-        assert!(text.lines.len() >= 3);
-    }
-
-    #[test]
-    fn test_render_hexdump_multiple_rows() {
-        let data: Vec<u8> = (0x00..0x18).collect();
-        let text = render_hexdump(&data);
-        let body: Vec<&Line> = text.lines[2..].iter().collect();
-        assert_eq!(body.len(), 3);
-    }
-
-    #[test]
-    fn test_render_hexdump_incomplete_row() {
-        let data = vec![0x01, 0x02, 0x03];
-        let text = render_hexdump(&data);
-        let body: Vec<&Line> = text.lines[2..].iter().collect();
-        assert_eq!(body.len(), 1);
     }
 
     #[test]
@@ -1245,16 +1156,16 @@ mod tests {
 
             let backend = TestBackend::new(80, 30);
             let mut terminal = Terminal::new(backend).unwrap();
-            terminal.draw(|f| draw(f, &state)).unwrap();
+            terminal.draw(|f| draw(f, &mut state)).unwrap();
         }
     }
 
     #[test]
     fn test_render_template_no_header() {
-        let state = AppState::new("/test");
+        let mut state = AppState::new("/test");
         let backend = TestBackend::new(80, 30);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| draw(f, &state)).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
     }
 
     #[test]
@@ -1313,7 +1224,7 @@ mod tests {
         state.connection_state = ConnectionState::Connecting;
         let backend = TestBackend::new(80, 30);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| draw(f, &state)).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
     }
 
     #[test]
@@ -1322,7 +1233,7 @@ mod tests {
         state.connection_state = ConnectionState::Failed("socket not found".to_string());
         let backend = TestBackend::new(80, 30);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| draw(f, &state)).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
     }
 
     #[test]
@@ -1337,7 +1248,7 @@ mod tests {
         state.block_header = Some(vec![0u8; 80]);
         let backend = TestBackend::new(80, 30);
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| draw(f, &state)).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
     }
 
     #[test]
@@ -1345,5 +1256,51 @@ mod tests {
         let state = AppState::new("/test");
         assert_eq!(state.connection_state, ConnectionState::Connecting);
         assert!(state.monitor.is_none());
+    }
+
+    #[test]
+    fn test_rebuild_heh_view_no_header() {
+        let mut state = AppState::new("/test");
+        rebuild_heh_view(&mut state);
+        assert!(state.heh_view.is_none());
+    }
+
+    #[test]
+    fn test_rebuild_heh_view_empty_header() {
+        let mut state = AppState::new("/test");
+        state.block_header = Some(vec![]);
+        rebuild_heh_view(&mut state);
+        assert!(state.heh_view.is_none());
+    }
+
+    #[test]
+    fn test_draw_template_focus_states_no_panic() {
+        let mut state = AppState::new("/test");
+        // Non-empty header so build_heh_view attempts to construct heh. In a
+        // TTY the view succeeds; headless (piped) cargo test fails the heh
+        // size query and rebuilds None. Either way drawing must not panic.
+        state.block_header = Some(vec![0xa3, 0xf2, 0xe1, 0xd0]);
+        rebuild_heh_view(&mut state);
+
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        state.focus = Focus::Main;
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+
+        state.focus = Focus::Template;
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+
+        // When the view built (TTY), focused rendering shows a cyan border.
+        if state.heh_view.is_some() {
+            let content: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(content.contains("TEMPLATE"));
+        }
     }
 }

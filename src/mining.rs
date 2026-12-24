@@ -217,12 +217,27 @@ impl MonitorClient {
     }
 
     /// Fetch the current block template and coinbase from Bitcoin Core.
-    /// Returns (block_bytes, coinbase_bytes).
-    pub async fn fetch_block_template(&self) -> Result<(Vec<u8>, Vec<u8>), BitcoinCapnpError> {
+    /// Returns (block_bytes, coinbase_bytes). The coinbase bytes are the
+    /// same assembled transaction returned by [`Self::get_coinbase_tx`]
+    /// with the same arguments, not the dummy coinbase inside the block.
+    ///
+    /// `payout_script` is the scriptPubKey of the caller's reward output,
+    /// placed first with the node's remaining block reward as value;
+    /// `extra_nonce` is appended to the coinbase scriptSig prefix.
+    /// Returns [`BitcoinCapnpError::InvalidCoinbaseData`] when the
+    /// structured coinbase data fails validation (see
+    /// [`Self::get_coinbase_tx`]).
+    pub async fn fetch_block_template(
+        &self,
+        payout_script: &[u8],
+        extra_nonce: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), BitcoinCapnpError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(Command::MonitorFetchBlockTemplate {
                 monitor_id: self.monitor_id,
+                payout_script: payout_script.to_vec(),
+                extra_nonce: extra_nonce.to_vec(),
                 reply: tx,
             })
             .map_err(|_| BitcoinCapnpError::ActorDisconnected)?;
@@ -278,11 +293,36 @@ impl MonitorClient {
     }
 
     /// Get the serialized coinbase transaction.
-    pub async fn get_coinbase_tx(&self) -> Result<Vec<u8>, BitcoinCapnpError> {
+    ///
+    /// Assembled client-side from the structured `CoinbaseTx` returned by
+    /// the node's `getCoinbaseTx` method, following Core's own client
+    /// construction: `payout_script` becomes the first output with the
+    /// node's remaining block reward as its value, followed by the
+    /// required outputs verbatim; the scriptSig is the returned prefix
+    /// plus `extra_nonce`; the single witness stack item is included when
+    /// present. Both this method and [`Self::fetch_block_template`] use
+    /// the same assembly, so their coinbase bytes are identical for the
+    /// same arguments.
+    ///
+    /// Returns [`BitcoinCapnpError::InvalidCoinbaseData`] without emitting
+    /// bytes when the structured data is invalid: negative or
+    /// over-`MAX_MONEY` reward, a required output value above
+    /// `MAX_MONEY` (including raw signed-negative patterns) or a final
+    /// output total above `MAX_MONEY`, a final scriptSig outside
+    /// 2..=100 bytes, a present witness that is not exactly 32 bytes, or
+    /// a required output that is not a complete canonically encoded
+    /// `CTxOut`.
+    pub async fn get_coinbase_tx(
+        &self,
+        payout_script: &[u8],
+        extra_nonce: &[u8],
+    ) -> Result<Vec<u8>, BitcoinCapnpError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(Command::MonitorGetCoinbaseTx {
                 monitor_id: self.monitor_id,
+                payout_script: payout_script.to_vec(),
+                extra_nonce: extra_nonce.to_vec(),
                 reply: tx,
             })
             .map_err(|_| BitcoinCapnpError::ActorDisconnected)?;
@@ -290,23 +330,50 @@ impl MonitorClient {
     }
 
     /// Get the witness commitment hash from the coinbase transaction.
-    pub async fn get_coinbase_commitment(&self) -> Result<Vec<u8>, BitcoinCapnpError> {
+    ///
+    /// Derived client-side from the final coinbase outputs (the payout
+    /// at index 0 plus the required outputs of the structured coinbase
+    /// transaction; the current schema has no commitment RPC) using the
+    /// BIP141 matching rule: the highest-index output whose scriptPubKey
+    /// is at least 38 bytes and starts with the commitment prefix wins.
+    /// Returns the 32-byte commitment, or an empty vector when no final
+    /// output matches. Returns [`BitcoinCapnpError::InvalidCoinbaseData`]
+    /// under the same final-output value and encoding rules as
+    /// [`Self::get_coinbase_tx`].
+    pub async fn get_coinbase_commitment(
+        &self,
+        payout_script: &[u8],
+    ) -> Result<Vec<u8>, BitcoinCapnpError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(Command::MonitorGetCoinbaseCommitment {
                 monitor_id: self.monitor_id,
+                payout_script: payout_script.to_vec(),
                 reply: tx,
             })
             .map_err(|_| BitcoinCapnpError::ActorDisconnected)?;
         rx.await.map_err(|_| BitcoinCapnpError::ActorDisconnected)?
     }
 
-    /// Get the index of the witness commitment output in the coinbase.
-    pub async fn get_witness_commitment_index(&self) -> Result<i32, BitcoinCapnpError> {
+    /// Get the index of the witness commitment output in the final
+    /// coinbase transaction.
+    ///
+    /// Derived client-side from the final coinbase outputs: the caller
+    /// payout at index 0 (see [`Self::get_coinbase_tx`]) followed by the
+    /// required outputs. The returned index is the actual final index of
+    /// the highest matching output (a payout-only match returns `0`).
+    /// Returns `-1` when no final output matches, and
+    /// [`BitcoinCapnpError::InvalidCoinbaseData`] under the same
+    /// final-output value and encoding rules as [`Self::get_coinbase_tx`].
+    pub async fn get_witness_commitment_index(
+        &self,
+        payout_script: &[u8],
+    ) -> Result<i32, BitcoinCapnpError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(Command::MonitorGetWitnessCommitmentIndex {
                 monitor_id: self.monitor_id,
+                payout_script: payout_script.to_vec(),
                 reply: tx,
             })
             .map_err(|_| BitcoinCapnpError::ActorDisconnected)?;

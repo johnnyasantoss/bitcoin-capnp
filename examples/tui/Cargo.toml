@@ -12,7 +12,9 @@ path = "src/main.rs"
 bitcoin-capnp = { path = "../.." }
 crossterm = { version = "0.29", features = ["event-stream"] }
 futures = { version = "0.3", default-features = false, features = ["std"] }
+heh = "0.6"
 ratatui = "0.30"
+tempfile = "3"
 tokio = {
   version = "1",
   features = [

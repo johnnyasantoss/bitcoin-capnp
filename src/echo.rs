@@ -47,7 +47,10 @@ impl EchoClient {
         rx.await.map_err(|_| BitcoinCapnpError::ActorDisconnected)?
     }
 
-    /// Explicitly destroy the echo interface on the server side.
+    /// Destroy the echo capability on the node.
+    ///
+    /// Sends the Echo interface's `destroy` method and waits for its
+    /// completion.
     pub async fn destroy(&self) -> Result<(), BitcoinCapnpError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
